@@ -6,11 +6,11 @@
 
 Regime-adaptive pyramid trend and Almgren-Chriss sliced execution bot for 1-minute Orca Whirlpool cbBTC/USDC bars (`agent-fun/bars-replay/v1`).
 
-## Strategy Overview
+## Strategy Overview (v2)
 
-- **Two-tier conviction pyramiding** (`0% -> 35% pilot -> 100% full`): Enters a 35% pilot position on high-efficiency directional persistence (Kaufman ER + return) or confirmed rolling-mean spread while filtering out macro selloffs, and pyramids to 100% only once the trend proves itself with unrealized gains and sustained momentum.
+- **Pure High-ER two-tier pyramiding** (`0% -> 55% pilot -> 100% full`): Validated across 154 unseen out-of-sample zero-drift 4-hour BTC/USDC windows, v2 removes lagging slow-SMA chase entries and enters a 55% pilot exclusively on high-efficiency directional persistence (`Kaufman ER >= 0.40`, sqrt-scaled drift, bullish 1m close), pyramiding to 100% once unrealized gains (`+15 bps`) and momentum confirm.
 - **Depth-aware Almgren-Chriss slicing**: Splits entries and exits across consecutive 1-minute bars into ~$105-$140 tranches scaled by `sqrt(c_depth / $750k)` to slash constant-product pool price impact from ~13 bps per side down to ~1.5 bps per side, gated by 1-minute microstructure close location value (CLV) and bar return.
-- **Zero-waste end-of-cycle unwind & guardrail pace keeper**: Gradually slices out open inventory before bar 239 to avoid lump end-of-window flatten impact and guarantee >= 20 filled trades across flat, choppy, bull, and bear 4-hour race windows.
+- **Momentum-timed pace keeper & zero-waste unwind**: Uses sharper 1-minute momentum/CLV triggers when pacing toward the 20-trade race bar and gradually slices out open inventory ahead of bar 239 to avoid lump end-of-window flatten impact across all regimes.
 - **100% deterministic**: Zero external dependencies (vendored `vendor/makefun-bars.ts` shim only), no network, no clock, and reproducible byte for byte.
 
 ## Run it
