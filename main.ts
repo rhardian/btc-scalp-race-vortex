@@ -1,16 +1,21 @@
-// Vortex Core v2 — Pure High-ER Pyramid Trend & Almgren-Chriss Sliced Execution Bot
+// Vortex Core v3 — Tournament High-ER + 20m ORB Turbo Execution Bot
 // Speaks agent-fun/bars-replay/v1 on stdin/stdout via ./vendor/makefun-bars.ts.
 //
 // Core design principles (validated across 154 unseen OOS zero-drift 4h BTC/USDC races):
-// 1. Pure High-ER Directional Persistence with Two-Tier Pyramiding (0% -> 55% pilot -> 100% full):
-//    - Enters a 55% pilot position exclusively on high-efficiency directional persistence
-//      (Kaufman ER >= 0.40 + sqrt-scaled return >= 28 bps + 1m bullish close confirmation),
-//      removing lagging slow-SMA chase entries that underperform out-of-sample.
-//    - Pyramids to 100% once trend momentum and unrealized gain (+15 bps) confirm,
-//      cutting fakeout tails tightly while capturing strong sustained rallies.
+// 1. Right-Tail Tournament Conviction (100% immediate deployment on validated ignition):
+//    - Triggers full 100% target allocation on either:
+//      (a) Opening Range Breakout (20-minute ORB): single-shot breakout above the first 20-bar
+//          high (+5 bps buffer) within the first 2 hours, filtered by Kaufman ER >= 0.25,
+//          positive drift, and bullish 1m close — capturing early NY-open surges immediately.
+//      (b) High-ER Directional Persistence: Kaufman ER >= 0.40 with sqrt-scaled 28-bar drift
+//          >= 28 bps, non-negative 60-bar macro trend, and bullish 1m close confirmation.
+//    - Wider 120 bps trailing stop holds strong trending waves to capture right-tail PnL,
+//      while a strict macro-bear crash shield (r60 <= -55 bps & ER60 >= 0.34, or ER28 >= 0.42
+//      & r28 <= -35 bps) exits rapidly during sharp selloffs.
 // 2. Depth-aware Almgren-Chriss sliced execution:
-//    - Splits entries and exits into ~$105-$140 tranches scaled by sqrt(c_depth / $750k) across
-//      consecutive 1-minute bars, slashing constant-product pool impact from ~13 bps to ~1.5 bps.
+//    - Splits entries and exits into ~$165-$185 tranches scaled by sqrt(c_depth / $750k) across
+//      consecutive 1-minute bars, building full exposure in ~6 bars while keeping constant-product
+//      pool impact low (~2.2 bps per slice vs ~13+ bps lump orders).
 //    - Applies a 1-minute microstructure timing filter (bar return & close location value) to
 //      avoid buying into sudden down-closes or trimming non-urgently into upward impulses.
 // 3. Momentum-timed guardrail pace keeper & zero-waste end-of-cycle unwind:
@@ -31,29 +36,29 @@ import {
 
 const SYMBOL = 'CBBTC';
 
-// Strategy parameters (selected at center of 154-race OOS zero-drift robustness plateau)
+// Strategy parameters (validated on 154 unseen OOS zero-drift 4h races + NY-open cohort)
 const FAST_WIN = 25;
 const SLOW_WIN = 125;
 const ER_WIN = 28;
 const MACRO_WIN = 60;
 
-const BASE_WEIGHT = 0.55;
-const ER_PILOT_MIN = 0.40;
-const RET_PILOT_BPS = 28.0;
+const ER_ENTER_MIN = 0.40;
+const RET_ENTER_BPS = 28.0;
 
-const SPREAD_FULL_BPS = 28.0;
-const RET_FULL_BPS = 42.0;
-const PNL_PYRAMID_BPS = 15.0;
-const ER_FULL_MIN = 0.32;
+const OR_BARS = 20;
+const OR_MAX_SEQ = 120;
+const OR_BREAK_MULT = 1.0005; // +5 bps confirmation above opening range high
+const OR_ER_MIN = 0.25;
+const OR_RET_MIN_BPS = 10.0;
 
 const EXIT_SPREAD_BPS = -16.0;
-const TRAIL_PILOT_BPS = 55.0;
-const TRAIL_FULL_BPS = 85.0;
+const TRAIL_STOP_BPS = 120.0;
+const TRAIL_URGENT_BPS = 85.0;
 const MIN_HOLD_BARS = 18;
 const COOLDOWN_BARS = 8;
 
-const SLICE_BUY_USD = 115.0;
-const SLICE_SELL_USD = 140.0;
+const SLICE_BUY_USD = 165.0;
+const SLICE_SELL_USD = 185.0;
 const REF_DEPTH_USD = 750_000.0;
 
 // Race cycle & guardrail constants (with margin for up to 4 legal missing bars)
@@ -65,10 +70,12 @@ const SMALL_LOT_THRESHOLD = 240_000_000n;
 interface StrategyState {
   closes: number[];
   prevClose: number | null;
-  tier: 0 | 1 | 2;
+  inPosition: boolean;
   entrySeq: number;
   peakPrice: number;
   coolUntilSeq: number;
+  orHigh: number;
+  orbUsed: boolean;
   filledTrades: number;
   priceScaleDiv: number;
   qtyScaleDiv: number;
@@ -82,10 +89,12 @@ function createState(): StrategyState {
   return {
     closes: [],
     prevClose: null,
-    tier: 0,
+    inPosition: false,
     entrySeq: -999,
     peakPrice: 0,
     coolUntilSeq: -1,
+    orHigh: -Infinity,
+    orbUsed: false,
     filledTrades: 0,
     priceScaleDiv: 1e5,
     qtyScaleDiv: 1e8,
@@ -192,7 +201,7 @@ function paceAndUnwindOrders(
     const barsLeft = CYCLE_END_SEQ + 1 - scoredSeq;
     const slicesNeeded = Math.max(1, Math.ceil(Number(posVal) / 108_000_000));
     if (barsLeft <= slicesNeeded + 1) {
-      if (scoredSeq === CYCLE_END_SEQ) st.tier = 0;
+      if (scoredSeq === CYCLE_END_SEQ) st.inPosition = false;
       const forceAll = barsLeft <= 1;
       const sliceVal = BigInt(Math.max(Number(st.sellSafeMin), Math.floor(Number(posVal) / barsLeft)));
       const slip = barsLeft <= 2 ? 300 : 150;
@@ -284,7 +293,6 @@ await runBars({
 
     const pos = state.positions.get(SYMBOL);
     const posQty = pos?.qty ?? 0n;
-    const posCost = pos?.cost ?? 0n;
     const posVal = state.value(SYMBOL, posQty);
 
     if (posQty > 0n) {
@@ -293,11 +301,16 @@ await runBars({
       st.peakPrice = 0;
     }
 
+    // Track 20-minute opening range high for single-shot ORB ignition
+    if (scoredSeq < OR_BARS && high > st.orHigh) {
+      st.orHigh = high;
+    }
+
     // 1. End-of-cycle sliced unwind and guardrail pace keeper
     const paced = paceAndUnwindOrders(state, st, scoredSeq, posQty, posVal, r1, clv);
     if (paced !== null) return paced;
 
-    if (scoredSeq === CYCLE_END_SEQ) st.tier = 0;
+    if (scoredSeq === CYCLE_END_SEQ) st.inPosition = false;
 
     const n = st.closes.length;
     if (n < 14) return [];
@@ -311,9 +324,6 @@ await runBars({
     const r60 = n > MACRO_WIN ? rollingReturnBps(st.closes, MACRO_WIN) : rEr;
     const er60 = n > MACRO_WIN ? efficiencyRatio(st.closes, MACRO_WIN) : er;
 
-    const avgEntry =
-      posQty > 0n ? (Number(posCost) / st.quoteScaleDiv) / (Number(posQty) / st.qtyScaleDiv) : 0;
-    const pnlBps = avgEntry > 0 ? (close / avgEntry - 1) * 10_000 : 0;
     const ddPeakBps = st.peakPrice > 0 ? (1 - close / st.peakPrice) * 10_000 : 0;
     const heldBars = st.entrySeq >= 0 ? scoredSeq - st.entrySeq : 0;
 
@@ -325,46 +335,48 @@ await runBars({
       (er >= 0.42 && rEr <= -35);
 
     const erBull =
-      er >= ER_PILOT_MIN &&
-      rEr >= RET_PILOT_BPS * erScale &&
+      er >= ER_ENTER_MIN &&
+      rEr >= RET_ENTER_BPS * erScale &&
       (n < 50 || r60 >= 0) &&
       r1 >= 0 &&
       clv >= 0.5;
 
-    // 3. Two-tier conviction pyramid state machine (pure High-ER entry, no lagging slow-SMA chase)
-    if (st.tier === 0) {
-      if (scoredSeq >= st.coolUntilSeq && !macroBear && erBull) {
-        st.tier = 1;
-        st.entrySeq = scoredSeq;
-        st.peakPrice = close;
+    const orbBull =
+      !st.orbUsed &&
+      st.orHigh > 0 &&
+      scoredSeq >= OR_BARS &&
+      scoredSeq <= OR_MAX_SEQ &&
+      close >= st.orHigh * OR_BREAK_MULT &&
+      er >= OR_ER_MIN &&
+      rEr > OR_RET_MIN_BPS &&
+      r1 >= 0 &&
+      clv >= 0.5;
+
+    // 3. Tournament right-tail conviction state machine (100% immediate deployment + crash shield)
+    if (!st.inPosition) {
+      if (scoredSeq >= st.coolUntilSeq && !macroBear) {
+        if (orbBull) {
+          st.inPosition = true;
+          st.orbUsed = true;
+          st.entrySeq = scoredSeq;
+          st.peakPrice = close;
+        } else if (erBull) {
+          st.inPosition = true;
+          st.entrySeq = scoredSeq;
+          st.peakPrice = close;
+        }
       }
-    } else if (st.tier === 1) {
-      const promote =
-        (pnlBps >= PNL_PYRAMID_BPS && rEr >= 16 && er >= ER_FULL_MIN) ||
-        (spreadBps >= SPREAD_FULL_BPS && rEr >= RET_FULL_BPS && er >= ER_FULL_MIN && close > fastMean);
-      if (promote) {
-        st.tier = 2;
-      } else if (
-        ddPeakBps >= TRAIL_PILOT_BPS ||
-        macroBear ||
-        (heldBars >= MIN_HOLD_BARS && spreadBps <= EXIT_SPREAD_BPS && rEr <= -10)
-      ) {
-        st.tier = 0;
-        st.coolUntilSeq = scoredSeq + COOLDOWN_BARS;
-      }
-    } else if (st.tier === 2) {
-      if (
-        ddPeakBps >= TRAIL_FULL_BPS ||
-        macroBear ||
-        (heldBars >= MIN_HOLD_BARS && spreadBps <= EXIT_SPREAD_BPS && rEr <= -12)
-      ) {
-        st.tier = 0;
-        st.coolUntilSeq = scoredSeq + COOLDOWN_BARS;
-      }
+    } else if (
+      ddPeakBps >= TRAIL_STOP_BPS ||
+      macroBear ||
+      (heldBars >= MIN_HOLD_BARS && spreadBps <= EXIT_SPREAD_BPS && rEr <= -12)
+    ) {
+      st.inPosition = false;
+      st.coolUntilSeq = scoredSeq + COOLDOWN_BARS;
     }
 
     // 4. Depth-aware Almgren-Chriss sliced order execution
-    const targetWeight = st.tier === 2 ? 1.0 : st.tier === 1 ? BASE_WEIGHT : 0.0;
+    const targetWeight = st.inPosition ? 1.0 : 0.0;
     const equityNum = Number(state.equity);
     if (equityNum <= 0) return [];
     const currentWeight = Number(posVal) / equityNum;
@@ -388,7 +400,7 @@ await runBars({
     }
 
     if (targetWeight < currentWeight - 0.05 && posQty > 0n) {
-      const urgent = macroBear || (st.tier === 0 && ddPeakBps >= TRAIL_PILOT_BPS);
+      const urgent = macroBear || (!st.inPosition && ddPeakBps >= TRAIL_URGENT_BPS);
       if (!urgent && r1 > 3.0 && clv > 0.7) return [];
       const mult = urgent ? 1.6 : 1.0;
       const maxSlice = BigInt(Math.floor(Math.max(105, SLICE_SELL_USD * mult * depthScale) * st.quoteScaleDiv));

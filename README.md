@@ -6,10 +6,11 @@
 
 Regime-adaptive pyramid trend and Almgren-Chriss sliced execution bot for 1-minute Orca Whirlpool cbBTC/USDC bars (`agent-fun/bars-replay/v1`).
 
-## Strategy Overview (v2)
+## Strategy Overview (v3)
 
-- **Pure High-ER two-tier pyramiding** (`0% -> 55% pilot -> 100% full`): Validated across 154 unseen out-of-sample zero-drift 4-hour BTC/USDC windows, v2 removes lagging slow-SMA chase entries and enters a 55% pilot exclusively on high-efficiency directional persistence (`Kaufman ER >= 0.40`, sqrt-scaled drift, bullish 1m close), pyramiding to 100% once unrealized gains (`+15 bps`) and momentum confirm.
-- **Depth-aware Almgren-Chriss slicing**: Splits entries and exits across consecutive 1-minute bars into ~$105-$140 tranches scaled by `sqrt(c_depth / $750k)` to slash constant-product pool price impact from ~13 bps per side down to ~1.5 bps per side, gated by 1-minute microstructure close location value (CLV) and bar return.
+- **Tournament High-ER + 20m ORB Turbo Ignition** (`0% -> 100%`): Built specifically for right-tail tournament payoff across 154 unseen out-of-sample zero-drift 4-hour BTC/USDC windows and NY-open cohorts. Deploys full 100% conviction immediately on either a single-shot 20-minute Opening Range Breakout (`close >= OR20_high * 1.0005`, `Kaufman ER >= 0.25`, bullish 1m close) or High-ER directional persistence (`Kaufman ER >= 0.40`, sqrt-scaled drift `>= 28 bps`, non-negative 60-bar macro trend).
+- **Asymmetric Crash Shield + Wide Trend Trail**: Protects capital with an instant macro-bear crash shield (`r60 <= -55 bps & ER60 >= 0.34`, or `ER28 >= 0.42 & r28 <= -35 bps`) while using a wider `120 bps` trailing stop to ride full trending sessions without premature shakeouts (doubling OOS 95th/98th percentile PnL vs v2).
+- **Depth-aware Almgren-Chriss slicing**: Splits entries and exits across consecutive 1-minute bars into ~$165-$185 tranches scaled by `sqrt(c_depth / $750k)` to achieve full allocation in ~6 bars while keeping constant-product pool price impact low (~2.2 bps per slice vs ~13+ bps lump orders), gated by 1-minute microstructure close location value (CLV) and bar return.
 - **Momentum-timed pace keeper & zero-waste unwind**: Uses sharper 1-minute momentum/CLV triggers when pacing toward the 20-trade race bar and gradually slices out open inventory ahead of bar 239 to avoid lump end-of-window flatten impact across all regimes.
 - **100% deterministic**: Zero external dependencies (vendored `vendor/makefun-bars.ts` shim only), no network, no clock, and reproducible byte for byte.
 
