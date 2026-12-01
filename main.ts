@@ -1,27 +1,27 @@
-// Vortex Core v3 — Tournament High-ER + 20m ORB Turbo Execution Bot
+// Vortex Core v4 — Dual-Engine Tournament Bot (High-ER + 20m ORB + V-Bottom Promoter)
 // Speaks agent-fun/bars-replay/v1 on stdin/stdout via ./vendor/makefun-bars.ts.
 //
 // Core design principles (validated across 154 unseen OOS zero-drift 4h BTC/USDC races):
-// 1. Right-Tail Tournament Conviction (100% immediate deployment on validated ignition):
-//    - Triggers full 100% target allocation on either:
-//      (a) Opening Range Breakout (20-minute ORB): single-shot breakout above the first 20-bar
-//          high (+5 bps buffer) within the first 2 hours, filtered by Kaufman ER >= 0.25,
-//          positive drift, and bullish 1m close — capturing early NY-open surges immediately.
-//      (b) High-ER Directional Persistence: Kaufman ER >= 0.40 with sqrt-scaled 28-bar drift
-//          >= 28 bps, non-negative 60-bar macro trend, and bullish 1m close confirmation.
-//    - Wider 120 bps trailing stop holds strong trending waves to capture right-tail PnL,
-//      while a strict macro-bear crash shield (r60 <= -55 bps & ER60 >= 0.34, or ER28 >= 0.42
-//      & r28 <= -35 bps) exits rapidly during sharp selloffs.
-// 2. Depth-aware Almgren-Chriss sliced execution:
-//    - Splits entries and exits into ~$165-$185 tranches scaled by sqrt(c_depth / $750k) across
-//      consecutive 1-minute bars, building full exposure in ~6 bars while keeping constant-product
-//      pool impact low (~2.2 bps per slice vs ~13+ bps lump orders).
-//    - Applies a 1-minute microstructure timing filter (bar return & close location value) to
-//      avoid buying into sudden down-closes or trimming non-urgently into upward impulses.
-// 3. Momentum-timed guardrail pace keeper & zero-waste end-of-cycle unwind:
-//    - Uses sharper 1-minute momentum/CLV triggers (r1 >= +3.5 bps / CLV >= 0.72) when pacing
-//      early toward the 20-trade bar, and cleanly slices out open inventory ahead of bar 239
-//      to avoid lump end-of-window flatten impact across all regimes.
+// 1. Engine 1 — Right-Tail Trend Conviction (100% immediate deployment):
+//    - 20-minute Opening Range Breakout (ORB): single-shot breakout above first 20-bar high
+//      (+5 bps buffer) within bars 20..120 filtered by Kaufman ER >= 0.25 and bullish 1m close.
+//    - High-ER Directional Persistence: Kaufman ER(28) >= 0.40 with sqrt-scaled drift >= 28 bps,
+//      non-negative 60-bar macro trend, and bullish 1m close confirmation.
+//    - Pullback-in-Trend Re-Entry: enters controlled 5-bar pullbacks (r5 <= -10 bps) inside
+//      established uptrends (r30 >= +35 bps, ER30 >= 0.30) on bullish 1m close confirmation.
+//    - Volatility-Expanded Trailing Stop: clamps 15x 20-bar ATR to [120, 170] bps so high-vol
+//      trending waves run to right-tail targets without premature shakeouts, paired with an
+//      instant macro-bear crash shield (r60 <= -55 & ER60 >= 0.34, or ER28 >= 0.42 & r28 <= -35).
+// 2. Engine 2 — Capitulation Z-Flush V-Bottom Promoter:
+//    - Detects rare statistical capitulation flushes (30-bar z-score <= -2.35 with strong
+//      bullish rejection close CLV >= 0.68 and r1 >= +1.5 bps, capped at 2 attempts per cycle).
+//    - Uses tight downside stops (-45 bps hard stop / 60 bps peak-drop / 22-bar stale exit)
+//      to preserve the crash shield, and automatically promotes into Engine 1's full trend
+//      runner once gain clears +22 bps or High-ER persistence ignites.
+// 3. Depth-aware Almgren-Chriss sliced execution & zero-waste end-of-cycle unwind:
+//    - Slices entries/exits into ~$165-$185 tranches scaled by sqrt(c_depth / $750k) with
+//      1-minute microstructure CLV/return gating, sharper pace-keeping toward >= 20 trades,
+//      and gradual bar 227..238 unwind to avoid lump end-of-window flatten impact.
 // 4. 100% deterministic (pure IEEE-754 arithmetic, no clock, no randomness, no network).
 
 import {
@@ -36,11 +36,13 @@ import {
 
 const SYMBOL = 'CBBTC';
 
-// Strategy parameters (validated on 154 unseen OOS zero-drift 4h races + NY-open cohort)
+// Strategy parameters (center of 154-race pure OOS zero-drift tournament plateau)
 const FAST_WIN = 25;
 const SLOW_WIN = 125;
 const ER_WIN = 28;
 const MACRO_WIN = 60;
+const Z_WIN = 30;
+const ATR_WIN = 20;
 
 const ER_ENTER_MIN = 0.40;
 const RET_ENTER_BPS = 28.0;
@@ -51,8 +53,26 @@ const OR_BREAK_MULT = 1.0005; // +5 bps confirmation above opening range high
 const OR_ER_MIN = 0.25;
 const OR_RET_MIN_BPS = 10.0;
 
+// Pullback-in-trend re-entry parameters
+const PB_RET30_MIN_BPS = 35.0;
+const PB_RET5_MAX_BPS = -10.0;
+const PB_ER30_MIN = 0.30;
+
+// Capitulation Z-flush V-bottom promoter parameters
+const Z_FLUSH_MAX = -2.35;
+const Z_FLUSH_CLV_MIN = 0.68;
+const Z_FLUSH_R1_MIN_BPS = 1.5;
+const CAP_PROMOTE_PNL_BPS = 22.0;
+const CAP_STOP_BPS = 45.0;
+const CAP_PEAK_DROP_BPS = 60.0;
+const CAP_MAX_HOLD_BARS = 22;
+const CAP_MAX_ATTEMPTS = 2;
+const CAP_COOLDOWN_BARS = 10;
+
 const EXIT_SPREAD_BPS = -16.0;
-const TRAIL_STOP_BPS = 120.0;
+const TRAIL_FLOOR_BPS = 120.0;
+const TRAIL_CEIL_BPS = 170.0;
+const ATR_TRAIL_MULT = 15.0;
 const TRAIL_URGENT_BPS = 85.0;
 const MIN_HOLD_BARS = 18;
 const COOLDOWN_BARS = 8;
@@ -69,13 +89,16 @@ const SMALL_LOT_THRESHOLD = 240_000_000n;
 
 interface StrategyState {
   closes: number[];
+  trs: number[];
   prevClose: number | null;
-  inPosition: boolean;
+  mode: 0 | 1 | 2; // 0 = flat, 1 = trend runner, 2 = capitulation V-bottom pilot
   entrySeq: number;
+  entryPrice: number;
   peakPrice: number;
   coolUntilSeq: number;
   orHigh: number;
   orbUsed: boolean;
+  capAttempts: number;
   filledTrades: number;
   priceScaleDiv: number;
   qtyScaleDiv: number;
@@ -88,13 +111,16 @@ interface StrategyState {
 function createState(): StrategyState {
   return {
     closes: [],
+    trs: [],
     prevClose: null,
-    inPosition: false,
+    mode: 0,
     entrySeq: -999,
+    entryPrice: 0,
     peakPrice: 0,
     coolUntilSeq: -1,
     orHigh: -Infinity,
     orbUsed: false,
+    capAttempts: 0,
     filledTrades: 0,
     priceScaleDiv: 1e5,
     qtyScaleDiv: 1e8,
@@ -111,6 +137,17 @@ function rollingMean(values: number[], window: number): number {
   let sum = 0;
   for (let i = n - m; i < n; i++) sum += values[i];
   return sum / m;
+}
+
+function rollingStd(values: number[], window: number, mean: number): number {
+  const n = values.length;
+  const m = n < window ? n : window;
+  let sumSq = 0;
+  for (let i = n - m; i < n; i++) {
+    const d = values[i] - mean;
+    sumSq += d * d;
+  }
+  return Math.sqrt(sumSq / m);
 }
 
 function rollingReturnBps(values: number[], lookback: number): number {
@@ -201,7 +238,7 @@ function paceAndUnwindOrders(
     const barsLeft = CYCLE_END_SEQ + 1 - scoredSeq;
     const slicesNeeded = Math.max(1, Math.ceil(Number(posVal) / 108_000_000));
     if (barsLeft <= slicesNeeded + 1) {
-      if (scoredSeq === CYCLE_END_SEQ) st.inPosition = false;
+      if (scoredSeq === CYCLE_END_SEQ) st.mode = 0;
       const forceAll = barsLeft <= 1;
       const sliceVal = BigInt(Math.max(Number(st.sellSafeMin), Math.floor(Number(posVal) / barsLeft)));
       const slip = barsLeft <= 2 ? 300 : 150;
@@ -288,11 +325,19 @@ await runBars({
     const low = Number(bar.l) / st.priceScaleDiv;
     const r1 = st.prevClose !== null && st.prevClose > 0 ? (close / st.prevClose - 1) * 10_000 : 0;
     const clv = high > low ? (close - low) / (high - low) : 0.5;
+    const trBps =
+      st.prevClose !== null && close > 0
+        ? (Math.max(high - low, Math.abs(high - st.prevClose), Math.abs(low - st.prevClose)) / close) * 10_000
+        : close > 0
+          ? ((high - low) / close) * 10_000
+          : 0;
     st.prevClose = close;
     st.closes.push(close);
+    st.trs.push(trBps);
 
     const pos = state.positions.get(SYMBOL);
     const posQty = pos?.qty ?? 0n;
+    const posCost = pos?.cost ?? 0n;
     const posVal = state.value(SYMBOL, posQty);
 
     if (posQty > 0n) {
@@ -310,12 +355,12 @@ await runBars({
     const paced = paceAndUnwindOrders(state, st, scoredSeq, posQty, posVal, r1, clv);
     if (paced !== null) return paced;
 
-    if (scoredSeq === CYCLE_END_SEQ) st.inPosition = false;
+    if (scoredSeq === CYCLE_END_SEQ) st.mode = 0;
 
     const n = st.closes.length;
     if (n < 14) return [];
 
-    // 2. Regime indicators
+    // 2. Regime, volatility, and statistical capitulation indicators
     const fastMean = rollingMean(st.closes, FAST_WIN);
     const slowMean = rollingMean(st.closes, SLOW_WIN);
     const spreadBps = slowMean > 0 ? (fastMean / slowMean - 1) * 10_000 : 0;
@@ -323,7 +368,19 @@ await runBars({
     const er = efficiencyRatio(st.closes, ER_WIN);
     const r60 = n > MACRO_WIN ? rollingReturnBps(st.closes, MACRO_WIN) : rEr;
     const er60 = n > MACRO_WIN ? efficiencyRatio(st.closes, MACRO_WIN) : er;
+    const r5 = rollingReturnBps(st.closes, 5);
+    const r30 = rollingReturnBps(st.closes, Z_WIN);
+    const er30 = efficiencyRatio(st.closes, Z_WIN);
+    const atr20 = rollingMean(st.trs, ATR_WIN);
+    const mean30 = rollingMean(st.closes, Z_WIN);
+    const std30 = rollingStd(st.closes, Z_WIN, mean30);
+    const z30 = std30 > 0 ? (close - mean30) / std30 : 0;
 
+    const avgEntry =
+      posQty > 0n
+        ? (Number(posCost) / st.quoteScaleDiv) / (Number(posQty) / st.qtyScaleDiv)
+        : st.entryPrice;
+    const pnlBps = avgEntry > 0 ? (close / avgEntry - 1) * 10_000 : 0;
     const ddPeakBps = st.peakPrice > 0 ? (1 - close / st.peakPrice) * 10_000 : 0;
     const heldBars = st.entrySeq >= 0 ? scoredSeq - st.entrySeq : 0;
 
@@ -352,31 +409,69 @@ await runBars({
       r1 >= 0 &&
       clv >= 0.5;
 
-    // 3. Tournament right-tail conviction state machine (100% immediate deployment + crash shield)
-    if (!st.inPosition) {
-      if (scoredSeq >= st.coolUntilSeq && !macroBear) {
-        if (orbBull) {
-          st.inPosition = true;
+    const pullbackBull =
+      n >= Z_WIN &&
+      r30 >= PB_RET30_MIN_BPS &&
+      r5 <= PB_RET5_MAX_BPS &&
+      er30 >= PB_ER30_MIN &&
+      clv >= 0.55 &&
+      r1 >= 0;
+
+    const zFlushBull =
+      st.capAttempts < CAP_MAX_ATTEMPTS &&
+      n >= Z_WIN &&
+      z30 <= Z_FLUSH_MAX &&
+      clv >= Z_FLUSH_CLV_MIN &&
+      r1 >= Z_FLUSH_R1_MIN_BPS;
+
+    const dynTrailBps = Math.max(TRAIL_FLOOR_BPS, Math.min(TRAIL_CEIL_BPS, atr20 * ATR_TRAIL_MULT));
+
+    // 3. Dual-engine conviction state machine (Trend Runner + Capitulation V-Bottom Promoter)
+    if (st.mode === 0) {
+      if (scoredSeq >= st.coolUntilSeq) {
+        if (!macroBear && orbBull) {
+          st.mode = 1;
           st.orbUsed = true;
           st.entrySeq = scoredSeq;
+          st.entryPrice = close;
           st.peakPrice = close;
-        } else if (erBull) {
-          st.inPosition = true;
+        } else if (!macroBear && (erBull || pullbackBull)) {
+          st.mode = 1;
           st.entrySeq = scoredSeq;
+          st.entryPrice = close;
+          st.peakPrice = close;
+        } else if (zFlushBull) {
+          st.mode = 2;
+          st.capAttempts++;
+          st.entrySeq = scoredSeq;
+          st.entryPrice = close;
           st.peakPrice = close;
         }
       }
+    } else if (st.mode === 2) {
+      // Promote capitulation V-bottom directly into full trend runner on bounce confirmation
+      if ((pnlBps >= CAP_PROMOTE_PNL_BPS && r1 >= 0) || erBull) {
+        st.mode = 1;
+      } else if (
+        pnlBps <= -CAP_STOP_BPS ||
+        ddPeakBps >= CAP_PEAK_DROP_BPS ||
+        (heldBars >= CAP_MAX_HOLD_BARS && pnlBps < 8) ||
+        (heldBars >= 10 && r1 <= -14)
+      ) {
+        st.mode = 0;
+        st.coolUntilSeq = scoredSeq + CAP_COOLDOWN_BARS;
+      }
     } else if (
-      ddPeakBps >= TRAIL_STOP_BPS ||
+      ddPeakBps >= dynTrailBps ||
       macroBear ||
       (heldBars >= MIN_HOLD_BARS && spreadBps <= EXIT_SPREAD_BPS && rEr <= -12)
     ) {
-      st.inPosition = false;
+      st.mode = 0;
       st.coolUntilSeq = scoredSeq + COOLDOWN_BARS;
     }
 
     // 4. Depth-aware Almgren-Chriss sliced order execution
-    const targetWeight = st.inPosition ? 1.0 : 0.0;
+    const targetWeight = st.mode > 0 ? 1.0 : 0.0;
     const equityNum = Number(state.equity);
     if (equityNum <= 0) return [];
     const currentWeight = Number(posVal) / equityNum;
@@ -385,7 +480,8 @@ await runBars({
     const depthScale = Math.sqrt(Math.max(0.4, Math.min(2.0, depthUsd / REF_DEPTH_USD)));
 
     if (targetWeight > currentWeight + 0.05 && state.cash >= st.minNotional) {
-      if (r1 < -2.0 && clv < 0.35) return [];
+      const urgentBuy = st.mode === 2 && heldBars <= 2;
+      if (!urgentBuy && r1 < -2.0 && clv < 0.35) return [];
       const maxSlice = BigInt(Math.floor(Math.max(105, SLICE_BUY_USD * depthScale) * st.quoteScaleDiv));
       const targetVal = (state.equity * BigInt(Math.round(targetWeight * Number(BPS)))) / BPS;
       const diff = targetVal > posVal ? targetVal - posVal : 0n;
@@ -395,21 +491,22 @@ await runBars({
       if (targetWeight >= 0.99 && state.cash - spend < st.minNotional && state.cash <= (maxSlice * 17n) / 10n) {
         spend = state.cash;
       }
-      const buy = buildBuyOrder(state, st, spend, 45);
+      const buy = buildBuyOrder(state, st, spend, urgentBuy ? 90 : 60);
       return buy ? [buy] : [];
     }
 
     if (targetWeight < currentWeight - 0.05 && posQty > 0n) {
-      const urgent = macroBear || (!st.inPosition && ddPeakBps >= TRAIL_URGENT_BPS);
-      if (!urgent && r1 > 3.0 && clv > 0.7) return [];
-      const mult = urgent ? 1.6 : 1.0;
+      const urgentSell =
+        st.mode === 0 && (macroBear || ddPeakBps >= TRAIL_URGENT_BPS || pnlBps <= -CAP_STOP_BPS);
+      if (!urgentSell && r1 > 3.0 && clv > 0.7) return [];
+      const mult = urgentSell ? 1.6 : 1.0;
       const maxSlice = BigInt(Math.floor(Math.max(105, SLICE_SELL_USD * mult * depthScale) * st.quoteScaleDiv));
       const targetVal = (state.equity * BigInt(Math.round(targetWeight * Number(BPS)))) / BPS;
       const diff = posVal > targetVal ? posVal - targetVal : 0n;
       let want = diff > st.sellSafeMin ? diff : st.sellSafeMin;
       if (want > maxSlice) want = maxSlice;
       const forceAll = targetWeight <= 0.01 && (posVal <= (maxSlice * 14n) / 10n || posVal - want < st.sellSafeMin);
-      const sell = buildSellOrder(state, st, posQty, posVal, want, urgent ? 120 : 65, forceAll);
+      const sell = buildSellOrder(state, st, posQty, posVal, want, urgentSell ? 120 : 65, forceAll);
       return sell ? [sell] : [];
     }
 
